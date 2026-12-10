@@ -370,8 +370,9 @@ def admit_patient(role, user, room_no, name, temp_f, confirmed=False):
 
 def save_visit(role, user, pid, fever_confirmed, treatment, remarks):
     require(role, "doctor")
-    if not (treatment or "").strip():
-        return "error", "Enter the treatment given or planned."
+    treatment = (treatment or "").strip()
+    if fever_confirmed and not treatment:
+        return "error", "Fever today: enter the treatment given or planned. Leave treatment blank only when there is no fever."
     with db(write=True) as c:
         today_d = app_today(c)
         p = c.execute("SELECT * FROM patients WHERE id=?", (pid,)).fetchone()
@@ -383,11 +384,59 @@ def save_visit(role, user, pid, fever_confirmed, treatment, remarks):
         try:
             c.execute("INSERT INTO visits(patient_id, day, doctor, fever_confirmed, treatment, remarks, recorded_at)"
                       " VALUES(?,?,?,?,?,?,?)",
-                      (pid, today_d.isoformat(), user, int(fever_confirmed), treatment.strip(),
+                      (pid, today_d.isoformat(), user, int(fever_confirmed), treatment,
                        (remarks or "").strip(), now_s()))
         except sqlite3.IntegrityError:
             return "error", "A doctor visit is already saved for this patient today."
-    return "success", "Visit saved."
+        temps = {r["day"]: r for r in c.execute("SELECT * FROM temperatures WHERE patient_id=?", (pid,))}
+        visits = {r["day"]: r["fever_confirmed"] for r in c.execute("SELECT * FROM visits WHERE patient_id=?", (pid,))}
+        streak = compute_streak(date.fromisoformat(p["admit_date"]), today_d, temps, visits)
+        if streak >= CURE_DAYS:
+            c.execute("UPDATE patients SET status='ready_discharge', outcome='discharge', marked_by=?, marked_at=?"
+                      " WHERE id=?", (user, now_s(), pid))
+            return "success", (f"Visit saved. {streak} fever-free days in a row — automatically marked ready "
+                               "for discharge. Admin will confirm and free the room.")
+    note = "" if treatment else " No treatment recorded (no fever)."
+    return "success", f"Visit saved.{note}"
+
+
+def assign_bed(role, user, room_no, name):
+    """Admin places a name on a vacant bed. No temperature yet — nurse must record it."""
+    require(role, "admin")
+    name = (name or "").strip()
+    if not name:
+        return "error", "Enter the patient's name."
+    with db(write=True) as c:
+        today_d = app_today(c)
+        try:
+            c.execute("INSERT INTO patients(name, room_no, admit_date, status, admitted_by)"
+                      " VALUES(?,?,?, 'active', ?)", (name, int(room_no), today_d.isoformat(), user))
+        except sqlite3.IntegrityError:
+            return "error", f"Room {room_no} is not vacant."
+    return "success", (f"{name} assigned to room {room_no}. "
+                       "The room now needs a temperature — the nurse records it.")
+
+
+def promote_visited(actor):
+    """Doctor already visited today and the fever-free streak is complete → discharge queue."""
+    changed = False
+    with db(write=True) as c:
+        today_d = app_today(c)
+        ts = today_d.isoformat()
+        for p in c.execute("SELECT * FROM patients WHERE status='active'").fetchall():
+            v = c.execute("SELECT doctor FROM visits WHERE patient_id=? AND day=?", (p["id"], ts)).fetchone()
+            if v is None:
+                continue
+            temps = {r["day"]: r for r in c.execute("SELECT * FROM temperatures WHERE patient_id=?", (p["id"],))}
+            visits = {r["day"]: r["fever_confirmed"] for r in c.execute(
+                "SELECT * FROM visits WHERE patient_id=?", (p["id"],))}
+            streak = compute_streak(date.fromisoformat(p["admit_date"]), today_d, temps, visits)
+            if streak >= CURE_DAYS:
+                c.execute("UPDATE patients SET status='ready_discharge', outcome='discharge', marked_by=?, marked_at=?"
+                          " WHERE id=? AND status='active'",
+                          (v["doctor"] or actor, now_s(), p["id"]))
+                changed = True
+    return changed
 
 
 def mark_ready(role, user, pid):
@@ -540,7 +589,9 @@ def patient_panel(info, role, user):
                 with st.form(f"visit_form_{pid}", clear_on_submit=True):
                     fever = st.radio("Fever today? (confirm or override the system flag)",
                                      ["Fever", "No fever"], index=0 if sys_fever else 1, horizontal=True)
-                    treat = st.text_area("Treatment", placeholder="e.g. Paracetamol, IV fluids")
+                    treat = st.text_area("Treatment", placeholder="Required if fever. Leave blank if no fever.")
+                    st.caption("No fever: treatment can be blank. Fever: treatment is required. "
+                               "If this visit completes 3 fever-free days, the patient is sent to discharge automatically.")
                     rem = st.text_area("Remarks (optional)")
                     if st.form_submit_button("Save visit", type="primary"):
                         st.session_state.doc_focus = p["room_no"]
@@ -550,15 +601,16 @@ def patient_panel(info, role, user):
                 st.success(f"Visit saved by {v['doctor']}: {v['treatment']}"
                            + (f" · {v['remarks']}" if v["remarks"] else "")
                            + f" · Fever: {'yes' if v['fever_confirmed'] else 'no'}")
-            can_ready = info["today_visit"] is not None and info["streak"] >= CURE_DAYS
-            if info["streak"] >= CURE_DAYS and info["today_visit"] is None:
-                st.caption("3 fever-free days reached. Save today's visit to enable discharge.")
-            if st.button("Mark ready for discharge", disabled=not can_ready, key=f"ready_{pid}", type="primary",
-                         help=f"Enabled only after {CURE_DAYS} consecutive fever-free days and today's visit."):
+            can_ready = info["today_visit"] is not None and info["streak"] >= CURE_DAYS and p["status"] == "active"
+            if info["streak"] >= CURE_DAYS and info["today_visit"] is None and p["status"] == "active":
+                st.info(f"**{CURE_DAYS} fever-free days reached.** Save today's visit (no fever) and discharge is marked automatically.")
+            if can_ready:
+                st.warning("This visit already qualifies. Mark ready for discharge if it was not sent automatically.")
+            if can_ready and st.button("Mark ready for discharge", key=f"ready_{pid}", type="primary"):
                 result(mark_ready(role, user, pid))
-            if not can_ready:
+            if p["status"] == "active" and not can_ready and not (info["streak"] >= CURE_DAYS and info["today_visit"] is None):
                 st.caption(f"Discharge needs {CURE_DAYS} consecutive fever-free days "
-                           f"(currently {info['streak']}). There is no override.")
+                           f"(currently {info['streak']}) and today's visit. It is marked automatically when both are met.")
             with st.expander("Record death"):
                 ok = st.checkbox("I confirm this patient has died. This cannot be undone.", key=f"dead_ok_{pid}")
                 if st.button("Mark deceased", disabled=not ok, key=f"dead_{pid}"):
@@ -583,12 +635,35 @@ def patient_panel(info, role, user):
                                    "WHERE patient_id=? ORDER BY day", c, params=(pid,))
     st.markdown("#### Temperature history")
     if len(temps):
-        chart = temps.set_index("day")[["temp_f"]].rename(columns={"temp_f": "Temperature (°F)"})
-        chart["Fever threshold"] = FEVER_F
-        st.line_chart(chart, height=200)
+        lo = float(temps["temp_f"].min())
+        hi = float(temps["temp_f"].max())
+        pad = max(0.4, (hi - lo) * 0.15) if hi > lo else 0.8
+        y_min, y_max = lo - pad, hi + pad
+        show_threshold = y_min <= FEVER_F <= y_max
+        plot_df = temps[["day", "temp_f"]].copy()
+        plot_df["day"] = pd.to_datetime(plot_df["day"])
+        try:
+            import altair as alt
+            base = alt.Chart(plot_df).mark_line(point=True).encode(
+                x=alt.X("day:T", title="Date"),
+                y=alt.Y("temp_f:Q", title="Temperature (°F)", scale=alt.Scale(domain=[y_min, y_max])),
+                tooltip=["day:T", "temp_f:Q"],
+            ).properties(height=220)
+            if show_threshold:
+                rule = alt.Chart(pd.DataFrame({"y": [FEVER_F]})).mark_rule(
+                    color="#e74c3c", strokeDash=[4, 4]).encode(y="y:Q")
+                st.altair_chart(base + rule, use_container_width=True)
+            else:
+                st.altair_chart(base, use_container_width=True)
+                st.caption(f"Fever threshold {FEVER_F} °F is outside this zoom ({y_min:.1f}–{y_max:.1f} °F).")
+        except Exception:
+            st.line_chart(plot_df.set_index("day")[["temp_f"]].rename(
+                columns={"temp_f": "Temperature (°F)"}), height=220)
+            st.caption(f"Fever threshold: {FEVER_F} °F")
         t = temps.copy()
         t["Fever flag"] = t["fever_flag"].map({1: "Fever", 0: "No fever"})
-        t["Corrected"] = t.apply(lambda r: f"yes (was {r['original_temp_f']:.1f})" if r["corrected"] else "", axis=1)
+        t["Corrected"] = t.apply(
+            lambda r: f"yes (was {r['original_temp_f']:.1f})" if r["corrected"] else "", axis=1)
         st.dataframe(t[["day", "temp_f", "Fever flag", "recorded_by", "Corrected"]].rename(
             columns={"day": "Date", "temp_f": "°F", "recorded_by": "Recorded by"}),
             hide_index=True, use_container_width=True)
@@ -618,6 +693,8 @@ def mortality_banner():
 
 
 def page_rooms(role, user):
+    if role == "doctor" and promote_visited(user):
+        st.rerun()
     today_d, rooms = load_rooms_cached()
     if role in ("doctor", "admin"):
         mortality_banner()
@@ -626,6 +703,24 @@ def page_rooms(role, user):
     for col, s in zip(cols, STATES):
         col.metric(STATES[s][0], counts[s])
     legend()
+
+    filter_options = ["All rooms"] + [STATES[s][0] for s in STATES]
+    default_filter = st.session_state.get("room_filter", "All rooms")
+    if default_filter not in filter_options:
+        default_filter = "All rooms"
+    room_filter = st.radio(
+        "Filter rooms", filter_options, index=filter_options.index(default_filter),
+        horizontal=True, key="room_filter_radio", label_visibility="collapsed")
+    st.session_state.room_filter = room_filter
+    state_by_label = {STATES[s][0]: s for s in STATES}
+    if room_filter == "All rooms":
+        visible = list(range(1, TOTAL_ROOMS + 1))
+    else:
+        want = state_by_label[room_filter]
+        visible = [n for n, info in rooms.items() if info["state"] == want]
+    st.caption(f"Showing {len(visible)} of {TOTAL_ROOMS} rooms"
+               + (f" · {room_filter}" if room_filter != "All rooms" else ""))
+
     sel = st.session_state.get("selected_room")
     css = []
     for n, info in rooms.items():
@@ -637,15 +732,28 @@ def page_rooms(role, user):
     st.markdown("<style>" + "".join(css) + "</style>", unsafe_allow_html=True)
     left, right = st.columns([1.35, 1])
     with left:
-        per_row = 8
-        for start in range(1, TOTAL_ROOMS + 1, per_row):
-            row = st.columns(per_row)
-            for i, n in enumerate(range(start, min(start + per_row, TOTAL_ROOMS + 1))):
-                row[i].button(f"{n} {STATES[rooms[n]['state']][3]}", key=f"room_{n}", on_click=select_room,
-                              args=(n,), use_container_width=True)
+        if not visible:
+            st.info(f"No rooms in “{room_filter}”.")
+        else:
+            per_row = 8
+            for start in range(0, len(visible), per_row):
+                chunk = visible[start:start + per_row]
+                row = st.columns(per_row)
+                for i, n in enumerate(chunk):
+                    row[i].button(f"{n} {STATES[rooms[n]['state']][3]}", key=f"room_{n}",
+                                  on_click=select_room, args=(n,), use_container_width=True)
     with right:
         if sel and rooms[sel]["patient"]:
             patient_panel(rooms[sel], role, user)
+        elif sel and role == "admin":
+            st.info(f"Room {sel} is vacant. Assign a patient name — the nurse still records the temperature.")
+            with st.form(f"assign_room_{sel}", clear_on_submit=True):
+                nm = st.text_input("Patient name")
+                if st.form_submit_button("Assign this bed", type="primary"):
+                    result(assign_bed(role, user, sel, nm))
+        elif sel and role == "nurse":
+            st.info(f"Room {sel} is vacant. Admit the patient with a name and a first temperature "
+                    f"({FEVER_F} °F or above) from Admit patient.")
         elif sel:
             st.info(f"Room {sel} is vacant.")
         else:
@@ -696,6 +804,25 @@ def page_needs_temp(role, user):
         st.rerun()
 
 
+def page_assign(role, user):
+    today_d, rooms = load_rooms_cached()
+    vacant = [n for n, r in rooms.items() if r["state"] == "vacant"]
+    st.subheader("Assign a patient to a vacant bed")
+    st.caption("Name only. The room shows as Needs temperature until a nurse records today's reading. "
+               "Nurses can also admit someone themselves with a name and a first temperature.")
+    if not vacant:
+        st.warning("All 74 rooms are occupied.")
+        return
+    with st.form("assign_form", clear_on_submit=True):
+        room = st.selectbox("Vacant room", vacant)
+        name = st.text_input("Patient name")
+        if st.form_submit_button("Assign bed", type="primary"):
+            res = assign_bed(role, user, room, name)
+            if res[0] == "success":
+                st.session_state.selected_room = room
+            result(res)
+
+
 def page_admit(role, user):
     today_d, rooms = load_rooms_cached()
     vacant = [n for n, r in rooms.items() if r["state"] == "vacant"]
@@ -717,6 +844,8 @@ def page_admit(role, user):
 
 
 def page_ready_doctor(role, user):
+    if promote_visited(user):
+        st.rerun()
     today_d, rooms = load_rooms_cached()
     ready = [r for r in rooms.values() if r["state"] == "ready_doctor"]
     eligible = [r for r in rooms.values() if r["state"] == "visited" and r["streak"] >= CURE_DAYS]
@@ -853,8 +982,8 @@ def page_staff(role, user):
 PAGES = {
     "nurse": {"Rooms": page_rooms, "Needs temperature": page_needs_temp, "Admit patient": page_admit},
     "doctor": {"Rooms": page_rooms, "Ready for doctor": page_ready_doctor, "Mortality": page_mortality},
-    "admin": {"Rooms": page_rooms, "Discharge queue": page_queue, "Mortality": page_mortality,
-              "Staff & logins": page_staff},
+    "admin": {"Rooms": page_rooms, "Assign bed": page_assign, "Discharge queue": page_queue,
+              "Mortality": page_mortality, "Staff & logins": page_staff},
 }
 
 # --------------------------------------------------------------------------- #
